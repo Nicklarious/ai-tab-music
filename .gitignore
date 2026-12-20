@@ -1,0 +1,14 @@
+.DS_Store
+__pycache__/
+*.pyc
+build/
+*.app
+.idea/
+now-playing
+volume
+paused
+watch.log
+watch.lock
+watch.err
+player.err
+tracks/
