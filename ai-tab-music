@@ -14,12 +14,14 @@ tabs closes, or when `ai-tab-music off` is set.
 import fcntl
 import os
 import pwd
+import random
 import re
 import shutil
 import signal
 import subprocess
 import sys
 import time
+from datetime import date
 from pathlib import Path
 
 HOME = Path.home()
@@ -47,12 +49,40 @@ SPECIAL_NAMES = (
 )
 RARE_NAMES = ("Royal Background.m4a",)
 LAN_RARE_NAMES = ("Attack Upon The Internet Background.m4a",)
+READY_MONTHS = (
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+)
+READY_RARES = (
+    "Halloween",
+    "Christmas",
+    "Fourth",
+    "New Year",
+    "Thanksgiving",
+    "Easter",
+    "Valentine",
+    "Patrick",
+)
+READY_LABELS = READY_MONTHS + READY_RARES
+READY_CHANCE = 1
 SPECIAL_CHANCE = 10
 RARE_CHANCE = 1
 LAN_CHANCE = 1
 NOW_PLAYING = SUPPORT / "now-playing"
 INTRODUCE = SUPPORT / "introduce-special"
+INTRODUCE_READY = SUPPORT / "introduce-ready"
 PLAY_NEXT = SUPPORT / "play-next"
+LAST_READY_RARE = SUPPORT / "last-ready-rare"
 PLAYER = Path("/usr/local/bin/ai-tab-music-play")
 PAUSE = SUPPORT / "paused"
 VOLUME = SUPPORT / "volume"
@@ -63,7 +93,7 @@ DEFAULT_VOLUME = 0.28
 # Matches a grok/claude command, a versioned binary, or `exec grok` inside
 # a sudo launcher. A dot in `.grok/bin` does not count as the command.
 SESSION = re.compile(
-    r"(?:^|[/\s;|&\"'`])(?:grok|claude)(?:-\d[\w.-]*)?(?=$|[/\s;|&\"'`])"
+    r"(?:^|[/\s;|&\"'`])(grok|claude)(?:-\d[\w.-]*)?(?=$|[/\s;|&\"'`])"
 )
 
 player = None
@@ -91,8 +121,8 @@ def real_tty(tty):
     return bool(tty) and tty not in {"?", "??", "-", "console"} and not tty.startswith("?")
 
 
-def terminal_tabs():
-    """Every tty that is a Grok or Claude tab, including ones opened later.
+def session_tabs():
+    """Return (all grok/claude ttys, grok-only ttys) from one ps snapshot.
 
     sudo -i gives the program a fresh pty and keeps the Terminal window on
     the parent tty. Both belong to the same tab, so ancestors are included.
@@ -104,7 +134,7 @@ def terminal_tabs():
             errors="replace",
         )
     except (OSError, subprocess.CalledProcessError):
-        return set()
+        return set(), set()
     parents = {}
     ttys = {}
     commands = []
@@ -118,10 +148,9 @@ def terminal_tabs():
         parents[pid] = ppid
         ttys[pid] = tty
         commands.append((pid, command))
-    matched = set()
-    for pid, command in commands:
-        if SESSION.search(command) is None:
-            continue
+
+    def walk(pid):
+        matched = set()
         seen = set()
         current = pid
         while current and current not in seen:
@@ -130,7 +159,25 @@ def terminal_tabs():
             if real_tty(tty):
                 matched.add(tty)
             current = parents.get(current)
-    return matched
+        return matched
+
+    all_tabs = set()
+    grok_tabs = set()
+    for pid, command in commands:
+        match = SESSION.search(command)
+        if match is None:
+            continue
+        found = walk(pid)
+        all_tabs |= found
+        if match.group(1) == "grok":
+            grok_tabs |= found
+    return all_tabs, grok_tabs
+
+
+def terminal_tabs():
+    """Every tty that is a Grok or Claude tab, including ones opened later."""
+    tabs, _grok = session_tabs()
+    return tabs
 
 
 def kill_named_players():
@@ -304,6 +351,169 @@ def paused():
     return PAUSE.exists()
 
 
+def easter_sunday(year):
+    a = year % 19
+    b, c = divmod(year, 100)
+    d, e = divmod(b, 4)
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return date(year, month, day)
+
+
+def thanksgiving_day(year):
+    first = date(year, 11, 1)
+    offset = (3 - first.weekday()) % 7
+    return date(year, 11, 1 + offset + 21)
+
+
+def holiday_name(today):
+    if today.month == 1 and today.day == 1:
+        return "New Year"
+    if today.month == 2 and today.day == 14:
+        return "Valentine"
+    if today.month == 3 and today.day == 17:
+        return "Patrick"
+    if today == easter_sunday(today.year):
+        return "Easter"
+    if today.month == 7 and today.day == 4:
+        return "Fourth"
+    if today.month == 10 and today.day == 31:
+        return "Halloween"
+    if today == thanksgiving_day(today.year):
+        return "Thanksgiving"
+    if today.month == 12 and today.day == 25:
+        return "Christmas"
+    return None
+
+
+def read_last_ready_rare():
+    try:
+        return LAST_READY_RARE.read_text().strip()
+    except OSError:
+        return ""
+
+
+def write_last_ready_rare(name):
+    try:
+        SUPPORT.mkdir(parents=True, exist_ok=True)
+        LAST_READY_RARE.write_text(name + "\n")
+    except OSError:
+        pass
+
+
+def mirror_ready():
+    try:
+        TRACK_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+    for name in ready_files():
+        src = LOGIC / name
+        dest = TRACK_DIR / name
+        if not src.is_file():
+            continue
+        try:
+            src_stat = src.stat()
+            if dest.is_file():
+                dest_stat = dest.stat()
+                if (
+                    dest_stat.st_size == src_stat.st_size
+                    and int(dest_stat.st_mtime) == int(src_stat.st_mtime)
+                ):
+                    continue
+            shutil.copy2(src, dest)
+            subprocess.run(
+                ["/usr/bin/xattr", "-c", str(dest)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            continue
+
+
+def pick_ready():
+    today = date.today()
+    holiday = holiday_name(today)
+    if holiday:
+        return f"Ready {holiday}.m4a", holiday
+    if random.randrange(100) < READY_CHANCE:
+        last = read_last_ready_rare()
+        choices = [name for name in READY_RARES if name != last] or list(READY_RARES)
+        picked = random.choice(choices)
+        return f"Ready {picked}.m4a", picked
+    return f"Ready {READY_MONTHS[today.month - 1]}.m4a", None
+
+
+def ready_files():
+    return [f"Ready {label}.m4a" for label in READY_LABELS]
+
+
+def afplay_ready(track, wait):
+    command = ["/usr/bin/afplay", str(track)]
+    try:
+        if wait:
+            subprocess.run(
+                command,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                cwd="/tmp",
+            )
+        else:
+            subprocess.Popen(
+                command,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                cwd="/tmp",
+            )
+    except OSError as exc:
+        log(f"ready failed {track.name}: {exc}")
+        return False
+    log(f"ready {song_name(track)}")
+    return True
+
+
+def play_ready():
+    if paused():
+        return
+    name, rare = pick_ready()
+    track = TRACK_DIR / name
+    if not track.is_file():
+        log(f"missing ready {name}")
+        return
+    if afplay_ready(track, wait=False) and rare:
+        write_last_ready_rare(rare)
+
+
+def premiere_ready():
+    """Play every Ready sting once before the bed. First launch only."""
+    if paused() or not INTRODUCE_READY.exists():
+        return False
+    stop_player()
+    mirror_ready()
+    log("ready premiere")
+    try:
+        INTRODUCE_READY.unlink()
+    except OSError:
+        pass
+    for name in ready_files():
+        if paused():
+            log("ready premiere paused")
+            break
+        track = TRACK_DIR / name
+        if not track.is_file():
+            log(f"missing ready {name}")
+            continue
+        afplay_ready(track, wait=True)
+    log("ready premiere done")
+    return True
+
+
 def watch():
     SUPPORT.mkdir(parents=True, exist_ok=True)
     lock_path = SUPPORT / "watch.lock"
@@ -325,12 +535,22 @@ def watch():
     next_try = 0.0
     fail_streak = 0
     started_at = 0.0
+    had_grok = bool(session_tabs()[1])
+    mirror_ready()
     while True:
         now = time.monotonic()
         volume = read_volume()
-        should = (not paused()) and bool(terminal_tabs())
+        tabs, grok = session_tabs()
+        grok_now = bool(grok)
+        should = (not paused()) and bool(tabs)
         alive = player is not None and player.poll() is None
+        premiered = False
         if should:
+            if INTRODUCE_READY.exists():
+                premiered = premiere_ready()
+                if premiered:
+                    current = None
+                    alive = False
             if alive:
                 if now - started_at >= 10:
                     fail_streak = 0
@@ -367,6 +587,9 @@ def watch():
             fail_streak = 0
             next_try = 0.0
             log("stopped")
+        if grok_now and not had_grok and not premiered:
+            play_ready()
+        had_grok = grok_now
         time.sleep(1.5)
 
 
@@ -457,6 +680,50 @@ def resolve_queries(queries):
     return titles
 
 
+def ready_labels():
+    return list(READY_LABELS)
+
+
+def match_ready(query):
+    folded = query.casefold().strip()
+    if folded.startswith("ready "):
+        folded = folded[6:]
+    labels = ready_labels()
+    exact = [label for label in labels if label.casefold() == folded]
+    if len(exact) == 1:
+        return exact[0], []
+    partial = [label for label in labels if folded in label.casefold()]
+    if len(partial) == 1:
+        return partial[0], []
+    return None, partial
+
+
+def cmd_ready(words):
+    labels = ready_labels()
+    if not words:
+        print("ready: " + ", ".join("Ready " + label for label in labels))
+        return
+    query = " ".join(words).strip()
+    label, choices = match_ready(query)
+    if label is None:
+        if choices:
+            raise SystemExit("which ready chime? " + ", ".join(choices))
+        raise SystemExit(
+            "no ready chime matches "
+            + query
+            + ". ready: "
+            + ", ".join("Ready " + name for name in labels)
+        )
+    mirror_ready()
+    name = f"Ready {label}.m4a"
+    track = TRACK_DIR / name
+    if not track.is_file():
+        raise SystemExit("missing ready " + name)
+    if not afplay_ready(track, wait=False):
+        raise SystemExit("ready failed " + name)
+    print("ready " + label)
+
+
 def cmd_music(words):
     if not words:
         print("next: " + queued_label())
@@ -481,7 +748,7 @@ def cmd_music(words):
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
     if cmd in {"help", "-h", "--help"}:
-        print("ai-tab-music status | on | off | volume 0.28 | music [set] <song>... | watch")
+        print("ai-tab-music status | on | off | volume 0.28 | music [set] <song>... | ready [chime] | watch")
         return
     if cmd == "status":
         cmd_status()
@@ -494,6 +761,8 @@ def main():
         cmd_off()
     elif cmd == "music":
         cmd_music(sys.argv[2:])
+    elif cmd == "ready":
+        cmd_ready(sys.argv[2:])
     elif cmd == "volume":
         if len(sys.argv) < 3:
             print(f"volume {read_volume():.2f}")

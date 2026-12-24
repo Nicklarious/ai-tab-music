@@ -14,10 +14,16 @@ for song in "$HERE/Music/"*" Background.m4a"; do
   cp "$song" "$LOGIC/"
 done
 
+for chime in "$HERE/Music/"Ready*.m4a; do
+  [ -f "$chime" ] || continue
+  cp "$chime" "$LOGIC/"
+done
+
 cp "$HERE/ai-tab-music-play.swift" \
    "$HERE/compose_mains.py" "$HERE/compose_hark.py" \
    "$HERE/compose_jackpot.py" "$HERE/compose_wild_card.py" \
    "$HERE/compose_royal.py" "$HERE/compose_attck.py" \
+   "$HERE/compose_ready.py" \
    "$HERE/render_red_line.py" "$SUPPORT/"
 
 if [ ! -w "$BIN" ]; then
